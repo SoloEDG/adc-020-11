@@ -19,21 +19,32 @@ class State:
     def fingerprint(self):
         return hashlib.sha256(json.dumps([self.log_rates,self.velocity,self.step],separators=(',',':')).encode()).hexdigest()
 
-def train_step(state, grid, observations, workers=1, lr=0.01, momentum=0.8):
+def train_step(state, grid, observations, workers=1, lr=0.01, momentum=0.8, stats=None):
     if len(state.log_rates)!=len(grid.ends): raise ValueError('model/grid shape')
     if workers<1 or lr<=0 or not math.isfinite(lr) or not 0<=momentum<1: raise ValueError('optimizer configuration')
-    if len({o.id for o in observations})!=len(observations): raise ValueError('duplicate subjects')
-    compiled=grid.compile(observations)
-    chunks=[compiled[i::workers] for i in range(workers)]
-    if workers==1: results=[evaluate(chunks[0],state.log_rates)]
+    if stats is None:
+        if len({o.id for o in observations})!=len(observations): raise ValueError('duplicate subjects')
+        compiled=grid.compile(observations)
+        chunks=[compiled[i::workers] for i in range(workers)]
+        if workers==1: results=[evaluate(chunks[0],state.log_rates)]
+        else:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                results=list(pool.map(evaluate,chunks,[state.log_rates]*workers))
+        mass=math.fsum(r.mass for r in results)
+        if mass<=0: raise ValueError('empty training cohort')
+        j=len(state.log_rates); k=len(state.log_rates[0])
+        grad=tuple(tuple(math.fsum(r.gradient[b][c] for r in results)/mass for c in range(k)) for b in range(j))
+        loss=math.fsum(r.loss for r in results)/mass
+        subjects=sum(len(r.identities) for r in results)
     else:
-        with ProcessPoolExecutor(max_workers=workers) as pool:
-            results=list(pool.map(evaluate,chunks,[state.log_rates]*workers))
-    mass=math.fsum(r.mass for r in results)
-    if mass<=0: raise ValueError('empty training cohort')
-    j=len(state.log_rates); k=len(state.log_rates[0])
-    grad=tuple(tuple(math.fsum(r.gradient[b][c] for r in results)/mass for c in range(k)) for b in range(j))
+        if stats.bins!=len(grid.ends) or stats.causes!=len(state.log_rates[0]): raise ValueError('stats/model shape')
+        mass=stats.mass
+        if mass<=0: raise ValueError('empty training cohort')
+        j=len(state.log_rates); k=len(state.log_rates[0])
+        grad=tuple(tuple((stats.exposures[b]*math.exp(state.log_rates[b][c])-stats.events[b][c])/mass for c in range(k)) for b in range(j))
+        loss=stats.loss_mean(state.log_rates)
+        subjects=stats.subjects
     velocity=tuple(tuple(momentum*state.velocity[b][c]+grad[b][c] for c in range(k)) for b in range(j))
     rates=tuple(tuple(state.log_rates[b][c]-lr*velocity[b][c] for c in range(k)) for b in range(j))
     new=State(rates,velocity,state.step+1)
-    return new,dict(loss=math.fsum(r.loss for r in results)/mass,mass=mass,subjects=sum(len(r.identities) for r in results),source=state.fingerprint)
+    return new,dict(loss=loss,mass=mass,subjects=subjects,source=state.fingerprint)
